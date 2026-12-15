@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import queue
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -18,13 +20,14 @@ import urllib.request
 import zlib
 
 from agent_messages import t
-from net import same_origin_opener
+from net import retry_pause, same_origin_opener
 from package_rules import ecosystems
 
 DEFAULT_API = 'https://patchfirst.dev'
 FALLBACK_API = 'https://ru.patchfirst.dev'
-REQUEST_TIMEOUT = 6
-TOTAL_TIMEOUT = 12
+REQUEST_TIMEOUT = 30
+TOTAL_TIMEOUT = 60
+MAX_RETRY_PAUSE = 10
 MAX_BYTES = 64 * 1024 * 1024
 MAX_LINE_BYTES = 2850
 _HEADER = re.compile(br'#patchfirst-public-names 2 (0|[1-9][0-9]{0,18})\n\Z')
@@ -233,9 +236,11 @@ def read_response(response, deadline, target):
             raise TimeoutError('public package-name download timed out')
         sock = getattr(getattr(getattr(response, 'fp', None), 'raw', None), '_sock', None)
         if sock is not None:
-            sock.settimeout(remaining)
+            sock.settimeout(min(remaining, REQUEST_TIMEOUT))
         part = read(min(64 * 1024, MAX_BYTES + 1 - size))
         if not part:
+            if getattr(response, 'length', None):
+                raise http.client.IncompleteRead(b'', response.length)
             return digest.hexdigest()
         size += len(part)
         if size > MAX_BYTES:
@@ -266,34 +271,38 @@ def download(url, headers, cafile, deadline, directory):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError('public package-name download timed out')
-                with open_list(req, timeout=remaining, cafile=cafile) as response:
+                with open_list(req, timeout=min(remaining, REQUEST_TIMEOUT), cafile=cafile) as response:
                     digest = read_response(response, deadline, target)
                     etag = content_etag(response.headers.get('ETag', ''), digest)
-            if not cancelled.is_set():
-                result.put((True, {'format': 2, 'url': url, 'etag': etag, 'sha256': digest,
-                                   'path': Path(temporary)}))
-                success = True
+            value = {'format': 2, 'url': url, 'etag': etag, 'sha256': digest, 'path': Path(temporary)}
+            success = True
         except Exception as error:
             if isinstance(error, urllib.error.HTTPError):
                 error.close()
-            result.put((False, error))
+            value = error
         finally:
             if not success or cancelled.is_set():
                 _unlink(temporary)
+        if not cancelled.is_set():
+            result.put((success, value))
 
     threading.Thread(target=fetch, name='patchfirst-public-names', daemon=True).start()
+    received = False
     try:
         success, value = result.get(timeout=max(0, deadline - time.monotonic()))
+        received = True
     except queue.Empty:
-        cancelled.set()
-        _unlink(temporary)
         raise TimeoutError('public package-name download timed out') from None
+    finally:
+        if not received:
+            cancelled.set()
+            _unlink(temporary)
     if not success:
         raise value
     return value
 
 
-def load(api, cache=None, *, cafile=None, offline=False, fallback=False, needed=()):
+def load(api, cache=None, *, cafile=None, offline=False, fallback=False, needed=(), warn=True, progress=True):
     """Download one common file, then select ecosystems locally; no selectors leave the owner."""
     use(None)
     if offline:
@@ -304,8 +313,10 @@ def load(api, cache=None, *, cafile=None, offline=False, fallback=False, needed=
         if fallback and origins[0] == DEFAULT_API:
             origins.append(FALLBACK_API)
         saved, selection = None, None
+        requests, schedule = {}, {}
         from uplink import USER_AGENT
-        deadline = time.monotonic() + TOTAL_TIMEOUT
+        started = time.monotonic()
+        deadline = started + TOTAL_TIMEOUT
         for origin in origins:
             url = origin + '/agent/public-names.json.gz'
             cached = read_cache(path, url)
@@ -315,13 +326,29 @@ def load(api, cache=None, *, cafile=None, offline=False, fallback=False, needed=
             headers = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip'}
             if cached and cached['etag']:
                 headers['If-None-Match'] = cached['etag']
+            requests[url] = (headers, cached)
+            schedule[url] = (started, 0)
+        if os.environ.get('PSR_OFFLINE') == '1':
+            schedule.clear()
+        if schedule and progress and sys.stderr.isatty():
+            print(t('patchfirst: {message}', message=t('Downloading the public package-name list...')),
+                  file=sys.stderr, flush=True)
+        while schedule:
+            # Each origin gets an initial attempt before any retries on the other.
+            url = min(schedule, key=schedule.get)
+            ready, attempt = schedule.pop(url)
+            now = time.monotonic()
+            if max(ready, now) >= deadline:
+                break
+            if ready > now:
+                time.sleep(ready - now)
+            now = time.monotonic()
+            request_deadline = min(deadline, now + REQUEST_TIMEOUT) if schedule else deadline
+            if request_deadline <= now:
+                break
+            headers, cached = requests[url]
             incoming = None
             try:
-                if os.environ.get('PSR_OFFLINE') == '1':
-                    raise OSError('network disabled')
-                request_deadline = min(deadline, time.monotonic() + REQUEST_TIMEOUT)
-                if request_deadline <= time.monotonic():
-                    continue
                 incoming = download(url, headers, cafile, request_deadline, path.parent)
                 revision, selection = read_list(incoming['path'], needed)
                 incoming['revision'] = revision
@@ -332,15 +359,23 @@ def load(api, cache=None, *, cafile=None, offline=False, fallback=False, needed=
                 break
             except urllib.error.HTTPError as error:
                 not_modified = error.code == 304 and cached is not None
+                retry_after = error.headers.get('Retry-After') if error.headers is not None else None
                 error.close()
-                if not_modified:
+                if error.code in (429, 502, 503, 504) or 520 <= error.code <= 524:
+                    delay = retry_pause(retry_after, attempt, MAX_RETRY_PAUSE)
+                    schedule[url] = (time.monotonic() + delay, attempt + 1)
+                elif not_modified:
                     try:
                         _, selection = read_list(cached['file'], needed)
                         break
                     except (OSError, ValueError):
                         saved = None
-            except (OSError, ValueError, EOFError, http.client.HTTPException):
-                pass
+            except (OSError, ValueError, EOFError, http.client.HTTPException) as error:
+                cause = getattr(error, 'reason', error)
+                if isinstance(cause, (TimeoutError, socket.timeout, ConnectionError, EOFError,
+                                      http.client.IncompleteRead, ssl.SSLEOFError)) or isinstance(error.__cause__, EOFError):
+                    delay = retry_pause(None, attempt, MAX_RETRY_PAUSE)
+                    schedule[url] = (time.monotonic() + delay, attempt + 1)
             finally:
                 if incoming is not None:
                     _unlink(incoming['path'])
@@ -349,7 +384,7 @@ def load(api, cache=None, *, cafile=None, offline=False, fallback=False, needed=
                 _, selection = read_list(saved['file'], needed)
             except (OSError, ValueError):
                 pass
-        if selection is None:
+        if selection is None and warn:
             print(t('patchfirst: {message}', message=t('could not obtain the public package-name list: '
                   'components outside the catalogue were not checked')), file=sys.stderr)
         use(selection)

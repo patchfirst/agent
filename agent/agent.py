@@ -12,7 +12,6 @@ host_uuid[, ca]. Addresses and server names are not sent to the service: it sees
 Cron: 17 */6 * * * python3 /opt/patchfirst/patchfirst.pyz run >/dev/null
 """
 import argparse
-from email.utils import parsedate_to_datetime
 import ipaddress
 import json
 import os
@@ -28,6 +27,7 @@ import uuid
 import anonymize
 import agent_messages
 from agent_messages import t
+from net import retry_pause
 import collect
 import catalog
 import project_registry
@@ -53,18 +53,6 @@ for product in catalog.CATALOG:
         COMMON_HOST_WORDS.update(re.findall(r"[a-z][a-z0-9]*", pattern.lower()))
 COMMON_HOST_PACKAGES = [re.compile(pattern) for product in catalog.CATALOG
                         for pattern in product.get("packages", [])]
-
-
-def retry_pause(value, attempt):
-    """Retry-After specifies seconds or an HTTP date; the wait is capped at one minute."""
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):
-        try:
-            seconds = parsedate_to_datetime(value).timestamp() - time.time()
-        except (TypeError, ValueError, OverflowError):
-            seconds = 2 * (attempt + 1)
-    return max(1, min(60, seconds))
 
 
 def host_markers(host, inv):
@@ -111,10 +99,12 @@ def gather(cfg, target=None, ssh_options=()):
     return inv
 
 
-def configure_public_scopes(api=None, cafile=None, cache=None, offline=False, fallback=False, needed=()):
+def configure_public_scopes(api=None, cafile=None, cache=None, offline=False, fallback=False, needed=(),
+                            *, warn=True, progress=True):
     # Retain the entry point name for local callers; identities use only this list.
     if api:
-        return public_package_names.load(api, cache, cafile=cafile, offline=offline, fallback=fallback, needed=needed)
+        return public_package_names.load(api, cache, cafile=cafile, offline=offline, fallback=fallback,
+                                         needed=needed, warn=warn, progress=progress)
     public_package_names.use(None)
 
 
@@ -266,9 +256,15 @@ def check(args):
     progress.step(t('Collecting program versions...'))
     host = target.rsplit('@', 1)[-1] if target else socket.gethostname()
     inv = gather({'host': host}, target, options) if target else gather({'host': host})
-    configure_public_scopes(api or public_package_names.DEFAULT_API, args.ca, offline=offline,
-                            fallback=not bool(api), needed=public_package_names.needed_ecosystems([inv]))
     args.api = api
+    names = configure_public_scopes(api or public_package_names.DEFAULT_API, args.ca, offline=offline,
+                                    fallback=not bool(api), needed=public_package_names.needed_ecosystems([inv]),
+                                    warn=args.json, progress=not args.json)
+    if names is None and not args.json and not offline:
+        note(t('Could not download the public package-name list. Without it, the rating would be too '
+               'high. Try again in a minute.'))
+        check_help(args, retry=False)
+        return 1
     # The common package list already admits public scoped names; a JSON preview makes only that GET.
     body = check_payload(target, options, inventory=inv)
     if args.json:
@@ -320,11 +316,14 @@ def wait_for_report(args, report_id, key, progress):
         time.sleep(min(POLL_INTERVAL, max(0, deadline - time.monotonic())))
 
 
-def check_help(args):
+def check_help(args, *, retry=True):
     """Failures before a report exists end with the next step, not only the reason."""
     if args.cmd == 'check' and not args.json and args.api and not getattr(args, 'report_url', None):
-        note(t('Try again in a few minutes; instructions and other ways to check: {url}',
-               url=args.api.rstrip('/') + '/check/'))
+        url = args.api.rstrip('/') + '/check/'
+        if retry:
+            note(t('Try again in a few minutes; instructions and other ways to check: {url}', url=url))
+        else:
+            note(t('Instructions and other ways to check: {url}', url=url))
 
 
 def prepare_payload(config, cfg, inv):
@@ -439,6 +438,9 @@ def main():
         link = uplink.Link(cfg["api"], cfg["fleet"], cfg["token"], cfg.get("ca"))
         summary = uplink.upload(link, cfg["host_uuid"], inv, cfg["secret"], cfg.get("identity_words", []),
                                 projects=projects)
+    except KeyboardInterrupt:
+        note(t('Interrupted.'))
+        return 130
     except (uplink.ApiError, anonymize.Leak, OSError, ValueError) as e:
         if isinstance(e, uplink.ApiError) and e.status == 402:
             print(t("patchfirst: {message}", message=t("server quota exhausted or payment required; open the dashboard")), file=sys.stderr)

@@ -1,8 +1,11 @@
 """HTTP requests and the public address check."""
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import gzip
 import ipaddress
 import json
 import os
+import socket
 import ssl
 import time
 import urllib.error
@@ -11,6 +14,21 @@ import urllib.request
 import zlib
 
 UA = "psr/1.0 (+security inventory)"
+
+
+def retry_pause(value, attempt, maximum=60):
+    """Read Retry-After seconds or an HTTP date with a bounded backoff."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            seconds = date.timestamp() - time.time()
+        except (TypeError, ValueError, IndexError, OverflowError, OSError):
+            seconds = 2 * (attempt + 1)
+    return min(maximum, max(1, seconds))
 
 
 def origin(url):
@@ -28,6 +46,8 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
         new_url = urllib.parse.urljoin(request.full_url, new_url)
         if origin(new_url) != origin(request.full_url):
             raise self.error or urllib.error.URLError('redirect to another origin refused')
+        # urllib would read the whole body before following; it has no size or time limit.
+        response.close()
         return super().redirect_request(request, response, code, message, headers, new_url)
 
 
@@ -80,7 +100,7 @@ def http(url, data=None, headers=None, timeout=60, retries=3, method=None, cafil
         except urllib.error.HTTPError as e:
             if e.code < 500 or attempt == retries - 1:
                 raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError):
             if attempt == retries - 1:
                 raise
         time.sleep(2 * (attempt + 1))

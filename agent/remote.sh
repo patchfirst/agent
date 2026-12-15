@@ -36,8 +36,9 @@ apt_origin_parse() {
   # Output: name and class. "local": no configured repository knows the name
   # (an outdated distro version still lists its newer versions).
   awk '
+    function repository(uri) {return uri ~ /^(https?|file|ftp|cdrom|(mirror|tor)([+][a-z]+)?):/}
     FNR==NR {
-      if ($2 ~ /^(https?|file):/) index_key=$2 " " $3
+      if (repository($2)) index_key=$2 " " $3
       if ($1=="release" && index_key!="") {
         origins[index_key] = ($0 ~ /(^|[ ,])o=(Debian|Ubuntu|UbuntuESMApps|UbuntuESM)(,|$)/ ? "distro" : "third_party")
         index_key=""
@@ -48,10 +49,10 @@ apt_origin_parse() {
       if (name!="") print name "\t" (!known ? "local" : distro && !third ? "distro" : third && !distro ? "third_party" : "unknown")
     }
     /^[^[:space:]].*:$/ {emit(); name=$0; sub(/:$/, "", name); distro=third=active=known=0; next}
-    $2 ~ /^(https?|file):/ {known=1}
+    repository($2) {known=1}
     $1=="***" {active=1; next}
     $2 ~ /^[0-9]+$/ && $1!="***" {active=0}
-    active && $2 ~ /^(https?|file):/ {
+    active && repository($2) {
       origin=origins[$2 " " $3]
       if (origin=="distro") distro=1
       if (origin=="third_party") third=1

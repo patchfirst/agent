@@ -28,7 +28,7 @@ except NameError:
 configure()
 
 # Same as uplink.USER_AGENT: the installer runs separately from the agent package.
-UA = 'psr/1.0 (+security inventory) patchfirst/1.3.1'
+UA = 'psr/1.0 (+security inventory) patchfirst/1.3.2'
 
 
 def canonical_config(config):
@@ -239,6 +239,7 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         if origin(new_url) != origin(request.full_url):
             raise ValueError(t('the agent must be downloaded from the API domain'))
+        response.close()
         return super().redirect_request(request, response, code, message, headers, new_url)
 
 
